@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "networksa",
   "name": "NetworkSA",
-  "version": "0.1.13",
+  "version": "0.2.0",
   "license": "BUSL-1.1",
   "platforms": [
     "darwin-arm64",
