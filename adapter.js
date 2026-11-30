@@ -1,388 +1,146 @@
-// Synthetic adapters — one per module — for the two products the manifest
-// declares. Replace this file (and, for anything with a wire protocol, a
-// driver/ beside it) to build a real plugin: main.js, the manifest shape and
-// the shell stay exactly as they are. A plugin that only does one of the two
-// things below simply does not export the other factory.
+// NetworkSA as a live-scan analyzer in SoundBase. NetworkSA is a PoE box that puts a tinySA or RF Explorer on the
+// show network; this plugin finds it by address and sweeps through it. The wire protocol is in driver/.
 
-import { HttpError } from '@soundbase/plugin-shell';
+import { NetworkSAClient, readStatus } from './driver/networksa-client.js';
 
-// The products these adapters announce their devices as. Each MUST be one of
-// the `deviceTypeId`s declared in soundbase-plugin.json — the shell warns and
-// the host ignores a device naming a product the manifest never declared.
-// `npm run rename` keeps them in step; a test asserts they agree.
-export const PRODUCT = 'plugin:template/synthetic';
-export const IEM_PRODUCT = 'plugin:template/synthetic-iem';
+export const PRODUCT = 'plugin:networksa/networksa';
 
-// ---------------------------------------------------------------------------
-// SpectrumAnalyzer: a synthetic spectrum
-// ---------------------------------------------------------------------------
+/** NetworkSA's fixed ports. Tests point these at a fake NetworkSA. */
+export const ports = { http: 80, scpi: 5025 };
 
-const MIN_FREQUENCY_HZ = 100_000;
-const MAX_FREQUENCY_HZ = 6_000_000_000;
-const RBW_HZ = [1_000, 3_000, 10_000, 30_000, 100_000, 300_000, 1_000_000];
-const DEFAULT_START_HZ = 470_000_000;
-const DEFAULT_STOP_HZ = 616_000_000;
-const DEFAULT_POINT_DIVISOR = 450;
-const MAX_POINTS = 2000;
-const SWEEP_INTERVAL_MS = 50;
+const MIN_POINTS = 2;
+const MAX_POINTS = 1024;
 
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-const round1 = (v) => Math.round(v * 10) / 10;
-const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
-// a gaussian "signal" bump, height in dB above the noise floor
-const bump = (f, center, width, height) =>
-  height * Math.exp(-(((f - center) / width) ** 2));
+// The analyzer on NetworkSA's USB jack, as its status page names it, and what that analyzer tunes. NetworkSA
+// itself goes to 6 GHz.
+function rangeOf(analyzer = '') {
+  if (analyzer.startsWith('tinySA Ultra')) return { minFrequencyHz: 100_000, maxFrequencyHz: 6_000_000_000 };
+  if (analyzer.startsWith('tinySA')) return { minFrequencyHz: 100_000, maxFrequencyHz: 960_000_000 };
+  if (analyzer.startsWith('RF Explorer')) return { minFrequencyHz: 240_000_000, maxFrequencyHz: 960_000_000 };
+  return { minFrequencyHz: 100_000, maxFrequencyHz: 6_000_000_000 };
+}
 
-const nearestRbw = (hz) =>
-  RBW_HZ.reduce((best, candidate) =>
-    Math.abs(candidate - hz) < Math.abs(best - hz) ? candidate : best
-  );
+const NO_ANALYZER = {
+  id: 'no-analyzer',
+  severity: 'critical',
+  message: "NetworkSA has no analyzer on its USB jack, or this range is outside the analyzer's. " +
+    'Plug a tinySA or RF Explorer into NetworkSA, or change the range.',
+};
 
-class SyntheticAnalyzerAdapter {
-  constructor(device, pluginConfig = {}) {
-    this.device = device;
-    this.sweepIntervalMs = isNum(pluginConfig.sweepIntervalMs)
-      ? pluginConfig.sweepIntervalMs
-      : SWEEP_INTERVAL_MS;
-    this.config = {
-      startHz: DEFAULT_START_HZ,
-      stopHz: DEFAULT_STOP_HZ,
-      pointCount: DEFAULT_POINT_DIVISOR + 1,
-      rbwHz: undefined,
+/**
+ * NetworkSAs at the addresses in the plugin settings (NetworkSA.local by default). Asks each one's status page,
+ * which changes nothing on the box, so it is safe to call every second.
+ */
+export async function discoverDevices(pluginConfig = {}) {
+  const hosts = String(pluginConfig.addresses || 'NetworkSA.local')
+    .split(',').map((h) => h.trim()).filter(Boolean);
+  const found = await Promise.all(hosts.map(async (host) => {
+    const s = await readStatus(host, ports.http);
+    if (!s) return null;
+    return {
+      id: `net:${host}`,                      // stable: the address and nothing else
+      name: `NetworkSA ${s.label || s.name || ''} (${host})`.replace(/\s+/g, ' '),
+      product: PRODUCT,
+      transport: { kind: 'network', host, port: ports.scpi },
     };
-    this.sweepCount = 0;
-    this.timer = null;
-    this.onFatal = null;
+  }));
+  return found.filter(Boolean);
+}
+
+export function createSpectrumAnalyzerAdapter(device) {
+  return new NetworkSAAdapter(device);
+}
+
+class NetworkSAAdapter {
+  constructor(device) {
+    this.host = hostOf(device);
+    this.client = null;
+    this.range = rangeOf();
+    this.effective = null;
+    this.sweeping = false;
+    this.onFatal = null;      // assigned by the shell
+    this.onWarnings = null;   // assigned by the shell (core 1.1)
   }
 
   async open() {
+    const status = await readStatus(this.host, ports.http);
+    if (!status) throw new Error(`No NetworkSA answers at ${this.host}. Check the address and that this computer can open http://${this.host}/`);
+    this.range = rangeOf(status.status);
+    this.client = new NetworkSAClient({ host: this.host, port: ports.scpi });
+    this.client.onFatal = (err) => this.onFatal?.(err);
+    await this.client.connect();
+    const id = await this.client.identify();
+    if (id.manufacturer !== 'MuffStuff') throw new Error(`${this.host} is not a NetworkSA (it says "${id.manufacturer} ${id.model}")`);
+    this.onWarnings?.(status.status.startsWith('Nothing') ? [NO_ANALYZER] : []);
     return {
-      capabilities: {
-        minFrequencyHz: MIN_FREQUENCY_HZ,
-        maxFrequencyHz: MAX_FREQUENCY_HZ,
-        rbwHz: [...RBW_HZ],
-      },
-      identity: { model: 'Synthetic', firmware: '0.1.0' },
+      capabilities: { ...this.range },
+      identity: { manufacturer: 'MuffStuff', model: `NetworkSA with ${status.status}`, firmware: id.firmware },
     };
   }
 
+  /** Clamp to what the analyzer tunes and NetworkSA's 2-1024 points, then report what NetworkSA settled on. */
   async applyConfig(cfg = {}) {
-    const startHz = clamp(
-      isNum(cfg.startHz) ? cfg.startHz : this.config.startHz,
-      MIN_FREQUENCY_HZ,
-      MAX_FREQUENCY_HZ
-    );
-    const stopHz = clamp(
-      isNum(cfg.stopHz) ? cfg.stopHz : this.config.stopHz,
-      startHz + 1,
-      MAX_FREQUENCY_HZ
-    );
-    const span = Math.max(1, stopHz - startHz);
-    let pointCount;
-    if (isNum(cfg.pointCount)) {
-      pointCount = Math.round(cfg.pointCount);
-    } else {
-      const step =
-        isNum(cfg.stepHz) && cfg.stepHz > 0
-          ? cfg.stepHz
-          : span / DEFAULT_POINT_DIVISOR;
-      pointCount = Math.round(span / step) + 1;
-    }
-    this.config = {
-      startHz,
-      stopHz,
-      pointCount: clamp(pointCount, 2, MAX_POINTS),
-      rbwHz: isNum(cfg.rbwHz) ? nearestRbw(cfg.rbwHz) : undefined,
+    const prev = this.effective ?? {};
+    const clampHz = (v) => Math.min(this.range.maxFrequencyHz, Math.max(this.range.minFrequencyHz, v));
+    let startHz = clampHz(isNum(cfg.startHz) ? cfg.startHz : (prev.startHz ?? 470_000_000));
+    let stopHz = clampHz(isNum(cfg.stopHz) ? cfg.stopHz : (prev.stopHz ?? 608_000_000));
+    if (stopHz <= startHz) stopHz = Math.min(this.range.maxFrequencyHz, startHz + 1_000_000);
+    if (stopHz <= startHz) startHz = stopHz - 1_000_000;
+    let pointCount = isNum(cfg.pointCount) ? cfg.pointCount
+      : isNum(cfg.stepHz) && cfg.stepHz > 0 ? Math.floor((stopHz - startHz) / cfg.stepHz) + 1
+        : (prev.pointCount ?? MAX_POINTS);
+    pointCount = Math.min(MAX_POINTS, Math.max(MIN_POINTS, Math.round(pointCount)));
+    const applied = await this.client.configure({ startHz, stopHz, pointCount });
+    this.effective = {
+      ...applied,
+      // a tinySA sweeps about 1000 points/s plus setup; an RF Explorer is slower
+      resolved: { sweepTimeMs: Math.round(1_000 + applied.pointCount * (this.range.maxFrequencyHz <= 960e6 ? 4 : 2)) },
     };
-    return { ...this.config };
+    return this.effective;
   }
 
   async startSweep(onTrace) {
-    if (this.timer) return;
-    this.timer = setInterval(
-      () => onTrace(this.buildTrace()),
-      this.sweepIntervalMs
-    );
-    this.timer.unref?.();
+    if (this.sweeping) return;
+    this.sweeping = true;
+    (async () => {
+      let empty = false;
+      while (this.sweeping) {
+        try {
+          const timeout = 5 * (this.effective?.resolved?.sweepTimeMs ?? 5_000) + 5_000;
+          const dbm = await this.client.sweep(timeout);
+          if (!this.sweeping) return;
+          if (dbm.length === this.effective?.pointCount) {
+            if (empty) { empty = false; this.onWarnings?.([]); }
+            onTrace(dbm);
+          } else {
+            // nothing on USB, or a range the analyzer can't do: say so, keep trying
+            if (!empty) { empty = true; this.onWarnings?.([NO_ANALYZER]); }
+            await new Promise((r) => setTimeout(r, 1_000));
+          }
+        } catch (err) {
+          if (this.sweeping) this.onFatal?.(err);
+          return;
+        }
+      }
+    })();
   }
 
   async stopSweep() {
-    if (!this.timer) return;
-    clearInterval(this.timer);
-    this.timer = null;
+    this.sweeping = false;
   }
 
   async close() {
-    await this.stopSweep();
-  }
-
-  buildTrace() {
-    const { startHz, stopHz, pointCount } = this.config;
-    const span = Math.max(1, stopHz - startHz);
-    const amps = new Array(pointCount);
-    const peakA = startHz + span * 0.33;
-    const peakB = startHz + span * 0.66;
-    const transient = startHz + span * 0.5;
-    this.sweepCount += 1;
-    // a transient on roughly one sweep in seven — this is why max-hold has to
-    // accumulate every sweep, not just the ones a client happens to poll
-    const withTransient = this.sweepCount % 7 === 0;
-    for (let i = 0; i < pointCount; i += 1) {
-      const f = startHz + (i * (stopHz - startHz)) / (pointCount - 1);
-      let amp = -100 + (Math.random() * 4 - 2);
-      amp += bump(f, peakA, span * 0.01, 45);
-      amp += bump(f, peakB, span * 0.006, 30);
-      if (withTransient) amp += bump(f, transient, span * 0.003, 50);
-      amps[i] = round1(amp);
-    }
-    return amps;
+    this.sweeping = false;
+    this.client?.close();
+    this.client = null;
   }
 }
 
-export function createSpectrumAnalyzerAdapter(device, pluginConfig) {
-  return new SyntheticAnalyzerAdapter(device, pluginConfig);
-}
+const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
 
-// ---------------------------------------------------------------------------
-// ChannelMonitoring + PropertyControl: a synthetic stereo IEM transmitter
-// ---------------------------------------------------------------------------
-//
-// Two stereo channels, each with a bodypack receiver paired to it. Audio
-// meters move on a slow sine so the bars visibly breathe; the packs drain
-// their batteries and wobble their RF. Every property the layout shows is
-// writable through `setProperty`, and the new value comes back as state —
-// which is the whole PropertyControl idea: the device is the truth.
-
-const IEM_CHANNEL_COUNT = 2;
-const IEM_MIN_MHZ = 470;
-const IEM_MAX_MHZ = 608;
-const IEM_STEP_MHZ = 0.025;
-const IEM_NAME_MAX = 8; // mirrors the manifest's channelName.maxLength
-const TX_POWER_MW = [10, 50, 100];
-// The shell coalesces `meters` to one patch per 50 ms tick, so reporting any
-// faster than that is wasted work; a real device reports at whatever rate it
-// has and lets the shell do the coalescing.
-const METER_INTERVAL_MS = 50;
-const PACK_INTERVAL_MS = 1_000;
-
-const quantize = (v, step) => Math.round(v / step) * step;
-const round3 = (v) => Math.round(v * 1000) / 1000;
-const nearestTxPower = (mw) =>
-  TX_POWER_MW.reduce((best, candidate) =>
-    Math.abs(candidate - mw) < Math.abs(best - mw) ? candidate : best
-  );
-
-class SyntheticIemAdapter {
-  constructor(device) {
-    this.device = device;
-    this.channels = {
-      1: {
-        channelName: 'VOX L',
-        frequency: 518.1,
-        txPower: 50,
-        mute: false,
-        rfState: true,
-      },
-      2: {
-        channelName: 'VOX R',
-        frequency: 542.35,
-        txPower: 50,
-        mute: false,
-        rfState: true,
-      },
-    };
-    this.packs = {
-      'pack:1': {
-        id: 'pack:1',
-        name: 'Pack 1',
-        channel: 1,
-        battery: { percent: 92, lifetimeInMinutes: 410 },
-        meters: { rf1: -55, lqi: 96 },
-      },
-      'pack:2': {
-        id: 'pack:2',
-        name: 'Pack 2',
-        channel: 2,
-        battery: { percent: 61, lifetimeInMinutes: 230 },
-        meters: { rf1: -63, lqi: 88 },
-      },
-    };
-    this.phase = 0;
-    this.meterTimer = null;
-    this.packTimer = null;
-    // assigned by the shell before open()
-    this.onState = null;
-    this.onWarnings = null;
-    this.onFatal = null;
-  }
-
-  async open() {
-    // the complete state first, so SoundBase renders a full card at once
-    for (const key of [
-      'channelName',
-      'frequency',
-      'txPower',
-      'mute',
-      'rfState',
-    ])
-      this.emitChannelKey(key);
-    this.onState?.('receivers', {
-      added: Object.values(this.packs).map((pack) => ({ ...pack })),
-      updated: [],
-      removed: [],
-    });
-    // an extension key: which pack each channel feeds, something SoundBase
-    // has no core key for. Declared in the manifest's stateKeys.
-    this.onState?.('x.template.packLink', {
-      channels: { 1: 'pack:1', 2: 'pack:2' },
-    });
-    this.meterTimer = setInterval(() => this.tickMeters(), METER_INTERVAL_MS);
-    this.meterTimer.unref?.();
-    this.packTimer = setInterval(() => this.tickPacks(), PACK_INTERVAL_MS);
-    this.packTimer.unref?.();
-    return {
-      channelCount: IEM_CHANNEL_COUNT,
-      properties: this.properties(),
-      identity: { model: 'Synthetic IEM', firmware: '0.1.0' },
-    };
-  }
-
-  async close() {
-    clearInterval(this.meterTimer);
-    clearInterval(this.packTimer);
-    this.meterTimer = null;
-    this.packTimer = null;
-  }
-
-  /** PropertyControl descriptors, in SoundBase's PropertyDescriptor shape. */
-  properties() {
-    const channel = (id, value) => ({
-      id,
-      scope: 'channel',
-      access: 'readWrite',
-      stateBinding: { key: id },
-      value,
-    });
-    return [
-      channel('txPower', { type: 'enum', options: TX_POWER_MW, unit: 'mW' }),
-      channel('mute', { type: 'boolean' }),
-      channel('frequency', {
-        type: 'number',
-        min: IEM_MIN_MHZ,
-        max: IEM_MAX_MHZ,
-        step: IEM_STEP_MHZ,
-        unit: 'MHz',
-      }),
-      channel('channelName', { type: 'string', maxLength: IEM_NAME_MAX }),
-    ];
-  }
-
-  /** `{ requestId, propertyId, channelIndex?, entityId?, value }` → applied, then reported. */
-  async setProperty({ propertyId, channelIndex, value }) {
-    const ch = this.channels[channelIndex];
-    if (!ch) {
-      throw new HttpError(
-        400,
-        'unknown_channel',
-        `${propertyId} is per channel; channelIndex must be 1..${IEM_CHANNEL_COUNT}`
-      );
-    }
-    switch (propertyId) {
-      case 'txPower':
-        if (!isNum(value)) throw badValue(propertyId, 'a number in mW');
-        ch.txPower = nearestTxPower(value);
-        break;
-      case 'mute':
-        ch.mute = Boolean(value);
-        break;
-      case 'frequency':
-        if (!isNum(value)) throw badValue(propertyId, 'a number in MHz');
-        // clamp and quantize, then echo: the card shows what the device did
-        ch.frequency = round3(
-          quantize(clamp(value, IEM_MIN_MHZ, IEM_MAX_MHZ), IEM_STEP_MHZ)
-        );
-        break;
-      case 'channelName':
-        if (typeof value !== 'string') throw badValue(propertyId, 'a string');
-        ch.channelName = value.trim().toUpperCase().slice(0, IEM_NAME_MAX);
-        break;
-      default:
-        throw new HttpError(
-          400,
-          'unknown_property',
-          `No property ${propertyId} on ${IEM_PRODUCT}`
-        );
-    }
-    this.emitChannelKey(propertyId, channelIndex);
-  }
-
-  emitChannelKey(key, only) {
-    const channels = {};
-    for (const [n, ch] of Object.entries(this.channels)) {
-      if (only === undefined || Number(n) === only) channels[n] = ch[key];
-    }
-    this.onState?.(key, { channels });
-  }
-
-  tickMeters() {
-    this.phase += 0.12;
-    const channels = {};
-    for (const [n, ch] of Object.entries(this.channels)) {
-      const swing = 14 * Math.sin(this.phase + Number(n));
-      const af = ch.mute ? -90 : round1(-24 + swing);
-      channels[n] = { af, afR: round1(af - 2.5), txOn: ch.rfState };
-    }
-    this.onState?.('meters', { timestamp: Date.now(), channels });
-  }
-
-  tickPacks() {
-    const updated = [];
-    for (const pack of Object.values(this.packs)) {
-      pack.battery.percent = Math.max(0, pack.battery.percent - 1);
-      pack.battery.lifetimeInMinutes = Math.max(
-        0,
-        pack.battery.lifetimeInMinutes - 4
-      );
-      pack.meters.rf1 = round1(pack.meters.rf1 + (Math.random() * 4 - 2));
-      pack.meters.lqi = clamp(
-        Math.round(pack.meters.lqi + (Math.random() * 6 - 3)),
-        0,
-        100
-      );
-      updated.push({
-        id: pack.id,
-        changes: { battery: { ...pack.battery }, meters: { ...pack.meters } },
-      });
-    }
-    this.onState?.('receivers', { added: [], updated, removed: [] });
-  }
-}
-
-const badValue = (propertyId, expected) =>
-  new HttpError(400, 'bad_value', `${propertyId} expects ${expected}`);
-
-export function createMonitoringAdapter(device, pluginConfig) {
-  return new SyntheticIemAdapter(device, pluginConfig);
-}
-
-// ---------------------------------------------------------------------------
-// discovery
-// ---------------------------------------------------------------------------
-
-// one fixed device per product, so the discovery path is exercised end to end
-export async function discoverDevices() {
-  return [
-    {
-      id: 'synthetic:1',
-      name: 'Synthetic Analyzer',
-      product: PRODUCT,
-      transport: { kind: 'synthetic' },
-    },
-    {
-      id: 'synthetic-iem:1',
-      name: 'Synthetic IEM',
-      product: IEM_PRODUCT,
-      transport: { kind: 'synthetic' },
-    },
-  ];
+function hostOf(device) {
+  if (device.config?.host) return String(device.config.host).trim();
+  const m = /^net:(.+)$/.exec(device.id ?? '');
+  if (m) return m[1];
+  throw new Error(`device ${device.id} has no address: set NetworkSA's address in its settings`);
 }
