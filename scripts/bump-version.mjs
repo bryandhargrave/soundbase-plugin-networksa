@@ -15,7 +15,7 @@
 // Prints the new version on stdout and nothing else, so a script can read it.
 // Makes no commit and no tag: that is the release workflow's job, or yours.
 
-import { execFileSync } from 'node:child_process';
+import { execSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -34,7 +34,8 @@ const before = read('package.json').version;
 
 // npm knows how to bump, and it keeps package-lock.json's root entry in step,
 // which a hand edit of package.json would not.
-execFileSync('npm', ['version', arg, '--no-git-tag-version'], {
+// Through the shell, so Windows finds npm.cmd; `arg` was checked against the pattern above, so it is safe there.
+execSync(`npm version ${arg} --no-git-tag-version`, {
   cwd: ROOT,
   stdio: ['ignore', 'ignore', 'inherit'],
 });
