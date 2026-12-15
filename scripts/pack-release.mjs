@@ -106,6 +106,19 @@ const capture = (cmd, cmdArgs, { cwd = ROOT } = {}) => {
   }
   return r.stdout.trim();
 };
+// zip and unzip where they're installed (CI, most Linux); otherwise the bsdtar that ships with Windows 10+ and
+// macOS, which writes and reads zips. On Windows it's named by path: Git Bash's GNU tar comes first on PATH there and
+// can't do zip.
+const haveZip = !spawnSync('zip', ['-v']).error && !spawnSync('unzip', ['-v']).error;
+const tar = process.platform === 'win32'
+  ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+  : 'tar';
+const zipTool = haveZip
+  ? { make: (zip, dir) => ['zip', ['-qr', zip, dir]], list: (zip) => ['unzip', ['-Z1', zip]],
+      read: (zip, file) => ['unzip', ['-p', zip, file]] }
+  : { make: (zip, dir) => [tar, ['--format', 'zip', '-cf', zip, dir]], list: (zip) => [tar, ['-tf', zip]],
+      read: (zip, file) => [tar, ['-xOf', zip, file]] };
+
 const git = (...gitArgs) => {
   const r = spawnSync('git', gitArgs, { cwd: ROOT, encoding: 'utf8' });
   return r.status === 0 ? r.stdout.trim() : null;
@@ -285,12 +298,12 @@ rmSync(join(packDir, 'scripts'), { recursive: true });
 const zipPath = join(outDir, `${id}-${version}.zip`);
 mkdirSync(outDir, { recursive: true });
 rmSync(zipPath, { force: true });
-run('zip', ['-qr', zipPath, packName], { cwd: tmp });
+run(...zipTool.make(zipPath, packName), { cwd: tmp });
 rmSync(tmp, { recursive: true, force: true });
 
 // -- check it against the Lab's rules ----------------------------------------
 
-const entries = capture('unzip', ['-Z1', zipPath]).split('\n');
+const entries = capture(...zipTool.list(zipPath)).split(/\r?\n/);
 const prefix = `${packName}/`;
 const stray = entries.find((e) => !e.startsWith(prefix) || e.includes('..'));
 if (stray) fail(`unexpected zip entry: ${stray}`);
@@ -303,7 +316,7 @@ for (const f of [
   if (!entries.includes(prefix + f)) fail(`the zip has no ${f} at its root`);
 }
 const zipped = JSON.parse(
-  capture('unzip', ['-p', zipPath, `${prefix}soundbase-plugin.json`])
+  capture(...zipTool.read(zipPath, `${prefix}soundbase-plugin.json`))
 );
 if (zipped.id !== id || zipped.version !== version) {
   fail(
