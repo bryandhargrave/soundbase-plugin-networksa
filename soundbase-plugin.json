@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "networksa",
   "name": "NetworkSA",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "BUSL-1.1",
   "platforms": [
     "darwin-arm64",
@@ -63,6 +63,13 @@
       "label": "NetworkSA addresses",
       "help": "NetworkSA's IP address or name, comma-separated for more than one, e.g. 10.10.11.10, NetworkSA-2.local. It's in the header of NetworkSA's own page.",
       "default": "NetworkSA.local"
+    },
+    {
+      "id": "password",
+      "type": "textinput",
+      "secret": true,
+      "label": "NetworkSA password",
+      "help": "Only if NetworkSA has a password set (on its Settings tab): SoundBase needs it to change NetworkSA's scan settings. Watching needs none."
     }
   ],
   "deviceConfigFields": [
